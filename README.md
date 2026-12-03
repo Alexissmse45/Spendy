@@ -4,7 +4,7 @@
 
 <h1 align="center">Spendy</h1>
 <p align="center"><em>Know where your money goes.</em></p>
-<p align="center">Offline-first personal finance for Android and iOS · Expo SDK 58 · Firebase · Cloudinary<br/>Made by <strong>@alexis2026</strong></p>
+<p align="center">Offline first personal project finance for Android and iOS · Expo SDK 58 · Firebase · Cloudinary<br/>Made by <strong>@alexis2026</strong></p>
 
 ---
 
