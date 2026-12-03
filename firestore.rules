@@ -1,0 +1,178 @@
+rules_version = '2';
+
+// Spendy Firestore Security Rules
+// - Every document lives under users/{uid}/... and is readable/writable only by that user.
+// - Guests never authenticate with Firebase, so they cannot reach any document.
+// - Writes are schema-validated; syncVersion must increase by exactly 1 per write
+//   and serverUpdatedAt must be the server time (prevents replaying stale data).
+// See docs/14-firestore-security-rules.md.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function emailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    function isIntOrNull(v) { return v == null || v is int; }
+    function isStrOrNull(v, max) { return v == null || (v is string && v.size() <= max); }
+    function isISODate(v) { return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
+    function isMoney(v) { return v is int && v > 0 && v <= 99999999999; }
+    function isCurrency(v) { return v is string && v.matches('^[A-Z]{3}$'); }
+
+    // Common sync metadata on every synced record.
+    function validSyncMeta(d, prev) {
+      return d.syncVersion is int
+        && (prev == null ? d.syncVersion >= 1 : d.syncVersion == prev.syncVersion + 1)
+        && d.serverUpdatedAt == request.time
+        && d.createdAt is int
+        && d.updatedAt is int
+        && isIntOrNull(d.get('deletedAt', null));
+    }
+
+    function cloudinaryUrl(v) {
+      return v == null || (v is string && v.size() < 600 && v.matches('^https://res[.]cloudinary[.]com/.*'));
+    }
+
+    function ownPublicId(v, uid) {
+      return v == null || (v is string && v.size() < 300 && v.matches('^spendy/' + uid + '/.*'));
+    }
+
+    function validTransaction(d, id, uid) {
+      return d.keys().hasOnly(['transactionId', 'type', 'amountMinor', 'currency', 'categoryId', 'description', 'paymentMethodId',
+          'transactionDate', 'receiptURL', 'receiptPublicId', 'scheduledExpenseId', 'createdAt', 'updatedAt', 'deletedAt',
+          'syncVersion', 'serverUpdatedAt'])
+        && d.transactionId == id
+        && d.type in ['expense', 'income']
+        && isMoney(d.amountMinor)
+        && isCurrency(d.currency)
+        && d.categoryId is string && d.categoryId.size() > 0 && d.categoryId.size() <= 100
+        && d.description is string && d.description.size() <= 200
+        && isStrOrNull(d.get('paymentMethodId', null), 100)
+        && isISODate(d.transactionDate)
+        && cloudinaryUrl(d.get('receiptURL', null))
+        && ownPublicId(d.get('receiptPublicId', null), uid)
+        && isStrOrNull(d.get('scheduledExpenseId', null), 200);
+    }
+
+    function validCategory(d, id) {
+      return d.keys().hasOnly(['categoryId', 'name', 'type', 'icon', 'color', 'isDefault', 'createdAt', 'updatedAt', 'deletedAt', 'syncVersion', 'serverUpdatedAt'])
+        && d.categoryId == id
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 40
+        && d.type in ['expense', 'income']
+        && d.icon is string && d.icon.size() <= 40
+        && d.color is string && d.color.matches('^#[0-9A-Fa-f]{6}$')
+        && d.isDefault is bool;
+    }
+
+    function validPaymentMethod(d, id) {
+      return d.keys().hasOnly(['paymentMethodId', 'name', 'icon', 'isDefault', 'createdAt', 'updatedAt', 'deletedAt', 'syncVersion', 'serverUpdatedAt'])
+        && d.paymentMethodId == id
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 40
+        && d.icon is string && d.icon.size() <= 40
+        && d.isDefault is bool;
+    }
+
+    function validBudget(d, id) {
+      return d.keys().hasOnly(['budgetId', 'categoryId', 'amountMinor', 'currency', 'period', 'startDate', 'endDate', 'alertThresholds',
+          'createdAt', 'updatedAt', 'deletedAt', 'syncVersion', 'serverUpdatedAt'])
+        && d.budgetId == id
+        && isStrOrNull(d.get('categoryId', null), 100)
+        && isMoney(d.amountMinor)
+        && isCurrency(d.currency)
+        && d.period == 'monthly'
+        && isISODate(d.startDate)
+        && (d.get('endDate', null) == null || isISODate(d.endDate))
+        && d.alertThresholds is list && d.alertThresholds.size() <= 10;
+    }
+
+    function validScheduled(d, id, uid) {
+      return d.keys().hasOnly(['expenseId', 'title', 'amountMinor', 'currency', 'categoryId', 'dueDate', 'description', 'recurrence',
+          'paymentStatus', 'reminderSettings', 'attachmentURL', 'attachmentPublicId', 'paidTransactionId', 'seriesId',
+          'createdAt', 'updatedAt', 'deletedAt', 'syncVersion', 'serverUpdatedAt'])
+        && d.expenseId == id
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 80
+        && isMoney(d.amountMinor)
+        && isCurrency(d.currency)
+        && d.categoryId is string && d.categoryId.size() <= 100
+        && isISODate(d.dueDate)
+        && d.description is string && d.description.size() <= 200
+        && d.recurrence is map
+        && d.recurrence.frequency in ['none', 'daily', 'weekly', 'monthly', 'yearly']
+        && d.paymentStatus in ['upcoming', 'paid', 'cancelled']
+        && d.reminderSettings is map
+        && cloudinaryUrl(d.get('attachmentURL', null))
+        && ownPublicId(d.get('attachmentPublicId', null), uid)
+        && isStrOrNull(d.get('paidTransactionId', null), 200)
+        && d.seriesId is string && d.seriesId.size() <= 200;
+    }
+
+    function validFinancialSettings(d, id) {
+      return id == 'default'
+        && d.keys().hasOnly(['settingsId', 'monthlySalaryMinor', 'additionalIncomeMinor', 'startingBalanceMinor', 'savingsGoalMinor',
+          'monthlyBudgetMinor', 'currency', 'privacySettings', 'createdAt', 'updatedAt', 'deletedAt', 'syncVersion', 'serverUpdatedAt'])
+        && d.settingsId == id
+        && isIntOrNull(d.get('monthlySalaryMinor', null))
+        && isIntOrNull(d.get('additionalIncomeMinor', null))
+        && isIntOrNull(d.get('startingBalanceMinor', null))
+        && isIntOrNull(d.get('savingsGoalMinor', null))
+        && isIntOrNull(d.get('monthlyBudgetMinor', null))
+        && isCurrency(d.currency)
+        && d.privacySettings is map;
+    }
+
+    function validEntity(collection, d, id, uid) {
+      return (collection == 'transactions' && validTransaction(d, id, uid))
+        || (collection == 'categories' && validCategory(d, id))
+        || (collection == 'paymentMethods' && validPaymentMethod(d, id))
+        || (collection == 'budgets' && validBudget(d, id))
+        || (collection == 'scheduledExpenses' && validScheduled(d, id, uid))
+        || (collection == 'financialSettings' && validFinancialSettings(d, id));
+    }
+
+    function validProfile(d, uid) {
+      return d.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'currency', 'timezone', 'themePreference', 'createdAt', 'updatedAt'])
+        && d.uid == uid
+        && isStrOrNull(d.get('displayName', null), 100)
+        && isStrOrNull(d.get('email', null), 320)
+        && isStrOrNull(d.get('photoURL', null), 1000)
+        && isCurrency(d.currency)
+        && d.timezone is string && d.timezone.size() <= 64
+        && d.themePreference in ['light', 'dark', 'system'];
+    }
+
+    // ---------------------------------------------------------------- profile
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create, update: if isOwner(uid) && emailVerified() && validProfile(request.resource.data, uid);
+      allow delete: if isOwner(uid);
+
+      // ------------------------------------------------------------ private records
+      match /{collection}/{docId} {
+        allow read: if isOwner(uid)
+          && collection in ['transactions', 'categories', 'paymentMethods', 'budgets', 'scheduledExpenses', 'financialSettings'];
+        allow create: if isOwner(uid) && emailVerified()
+          && validSyncMeta(request.resource.data, null)
+          && validEntity(collection, request.resource.data, docId, uid);
+        allow update: if isOwner(uid) && emailVerified()
+          && validSyncMeta(request.resource.data, resource.data)
+          && validEntity(collection, request.resource.data, docId, uid);
+        // Hard deletes are only used by account deletion (records are otherwise soft-deleted).
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
